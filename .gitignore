@@ -44,3 +44,11 @@ Temporary Items
 *.out
 *.in
 *.pyc
+
+# Google OAuth credentials
+client_secret.json
+
+# Gmail sign-in token
+token.json
+*.unsent
+.venv/

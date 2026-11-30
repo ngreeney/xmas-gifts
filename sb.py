@@ -96,7 +96,7 @@ class oneliner:
           if len(value) == 1:
             if self.opts[key][2] == 'int':
               self.opts[key][1] = int(value[0])
-            if self.opts[key][2] == 'float':
+            elif self.opts[key][2] == 'float':
               self.opts[key][1] = float(value[0])
             else: 
               self.opts[key][1] = value[0]
