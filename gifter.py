@@ -1,17 +1,17 @@
-# gifter.py version 0.2014.0
+# gifter.py
 #
-# reads a text file of names and emails, builds a directed graph with
-# single out degree and single indegree (permutation) and ensures no
-# reciporical edges; outputs a textfile be copied into email
+# reads a text file of participants and builds a random gift assignment
+# (a permutation) with these constraints:
+#   - nobody gives to themself
+#   - no reciprocal pairs (A->B and B->A)
+#   - nobody gives to someone in their own household
+#   - nobody gives to who they gave to last year or two years ago
+# dry run: outputs a summary plus the text of each person's email
+# with -send: emails each person their assignment from your Gmail
 #
-# NEW THIS VERSION:
-#   - everything; idea migrated from matlab code
-#
-# FOR NEXT VERSION:
-#   - couples constraints
-#   - automated email
-#
-# FOR SOME FUTURE VERSION:
+# input file format (whitespace separated, one participant per line,
+# '#' starts a comment line):
+#   <name> <email> <household> ... <2 years ago> <last year>
 #
 # usage:
 #        > python gifter.py <options-list>
@@ -22,80 +22,41 @@
 # options:
 #
 #  -seed       <int>     seed for random number generator
-#  -inFname    <str>     input csv file
+#  -inFname    <str>     input file
 #  -outFname   <str>     output text file
 #  -optsFname  <str>     file for input options
+#  -amount     <int>     approximate gift value in dollars (default 100)
+#  -version    <str>     version shown in the email signature (default 0.2026)
+#  -subject    <str>     email subject (default "Xmas Gift Exchange")
+#  -send                 email everyone through Gmail without showing the
+#                        pairings; without it the script is a dry run that
+#                        prints the pairings and writes the emails to outFname
+#  -clientSecret <str>   Google OAuth client file (default client_secret.json)
+#
+# sending setup: see mailer.py
 #
 
-
-
-#import numpy as np
-#import scipy
-#import scipy.io
-#import matplotlib
-#matplotlib.use('Agg')
-#import matplotlib.pyplot as plt
+import html
+import random
 import sys
 
-import numpy.random as random
-from email.mime.text import MIMEText
-import smtplib
-
 import sb
-
-def ensurelist(listorother):
-  if type(listorother).__name__ == 'list':
-    return listorother
-  else:
-    return [listorother]
-
-def sendEmail():
-    try:
-        message = (service.users().messages().send(userId=user_id, body=message)
-                   .execute())
-        print('Message Id: %s' % message['id'])
-        return message
-    except Exception:
-        print('An error occurred: %s' % Exception)
-
-def get_credentials():
-    """Gets valid user credentials from storage.
-
-    If nothing has been stored, or if the stored credentials are invalid,
-    the OAuth2 flow is completed to obtain the new credentials.
-
-    Returns:
-        Credentials, the obtained credential.
-    """
-    home_dir = os.path.expanduser('~')
-    credential_dir = os.path.join(home_dir, '.credentials')
-    if not os.path.exists(credential_dir):
-        os.makedirs(credential_dir)
-    credential_path = os.path.join(credential_dir,
-                                   'gmail-python-quickstart.json')
-
-    store = Storage(credential_path)
-    credentials = store.get()
-    if not credentials or credentials.invalid:
-        flow = client.flow_from_clientsecrets(CLIENT_SECRET_FILE, SCOPES)
-        flow.user_agent = APPLICATION_NAME
-        if flags:
-            credentials = tools.run_flow(flow, store, flags)
-        else: # Needed only for compatibility with Python 2.6
-            credentials = tools.run(flow, store)
-        print('Storing credentials to ' + credential_path)
-    return credentials
 
 
 # initialize class to read options
 options = sb.oneliner()
-options.helpmsg = ('usage: \n       > python baroc.py <options-list>\n'+
+options.helpmsg = ('usage: \n       > python gifter.py <options-list>\n'+
     'example:'+
     '\noptions:\n')
 options.addopt('seed',                   -1,'seed for random number generator','int')
-options.addopt('inFname',      'infileKid.in','input filename for matrix','str')
-options.addopt('outFname',    'outfileKid.out','output filename for matrix','str')
+options.addopt('inFname',      'infileKid.in','input participants file','str')
+options.addopt('outFname',    'outfileKid.out','output summary/email file','str')
 options.addopt('optsFname',            None,'options file','str')
+options.addopt('amount',                100,'approximate gift value in dollars','int')
+options.addopt('version',          '0.2026','version shown in the email signature','str')
+options.addopt('subject','Xmas Gift Exchange','email subject line','str')
+options.addopt('send',                 False,'actually email everyone (otherwise a dry run)','bool')
+options.addopt('clientSecret','client_secret.json','Google OAuth client file for sending','str')
 
 # read in commandline to get options filename, help
 options.parsecmd(sys.argv)
@@ -120,8 +81,13 @@ seed       = options.getopt('seed')
 inFname    = options.getopt('inFname')
 outFname   = options.getopt('outFname')
 optsFname  = options.getopt('optsFname')
+amount     = options.getopt('amount')
+version    = options.getopt('version')
+subject    = options.getopt('subject')
+send       = options.getopt('send') in (True, 'True', 'true', '1', 'yes')
+clientSecret = options.getopt('clientSecret')
 
-if seed is -1:
+if seed == -1:
    print('seed is set to -1, or no seed given')
 else:
    random.seed(seed)
@@ -130,93 +96,108 @@ else:
 
 bar = '\n\n###########################################################################\n\n'
 
-f = open(inFname,'r')
+# read participants from file, skipping blank lines and '#' comments
+# columns: <name> <email> <household> ... <2 years ago> <last year>
+people = []
+with open(inFname, 'r') as f:
+    for line in f:
+        fields = line.split()
+        if fields and not fields[0].startswith('#'):
+            people.append(fields)
+k = len(people)
 
-f2 = open(outFname, 'w')
+def violation(giver, recv):
+    """Return the reason giver->recv breaks a rule, or None if it is allowed."""
+    g, r = people[giver], people[recv]
+    if giver == recv:
+        return 'giving to themself'
+    if receiver[recv] == giver:
+        return 'giving to their giver'
+    if r[2] == g[2]:
+        return 'giving within household'
+    if r[0] == g[-1]:
+        return 'same as last year'
+    if r[0] == g[-2]:
+        return 'same as 2 years ago'
+    return None
 
-# read names from file
-k=0
-name_email = {}
-for line in f:
-#    print('Line: ',line)
-    name_email[k] = line.split()
-    k = k+1
-#print(name_email)
-
-# randomly choose assingnments
-satisfied = 0
-full_list = range(k)
-count = 0
-maxTries = 500
-while not satisfied and count<maxTries:
-#    print('trial %d' % count)
-    receiver  = {}
-    remainder = list(full_list)
-
-    for i in range(k):
-        receiver[i] = remainder.pop(random.randint(0,len(remainder)))
-
-    # check
-    satisfied = 1
-    for i in range(k):
-        print(i, name_email[i][0],name_email[receiver[i]][-1])
-        if receiver[i] == i: #giving to themself
-            print("Trial {}: Giving to Themself".format(count))
-            satisfied = 0
-            break
-        if receiver[receiver[i]] == i: #giving to the giver
-            print("Trial {}: Giving to Giver".format(count))
-            satisfied = 0
-            break
-        if name_email[receiver[i]][0] == name_email[i][2]: #giving to SigOther
-            print("Trial {}: Giving to SO, {} to {}".format(count,name_email[receiver[i]][0],name_email[i][0]))
-            satisfied = 0
-            break
-        if name_email[receiver[i]][0] == name_email[i][-1]:#giving to last year
-            print("Trial {}: Giving same as Last Year, {} to {}".format(count,name_email[receiver[i]][0],name_email[i][0]))
-            satisfied = 0
-            break
-        if name_email[receiver[i]][0] == name_email[i][-2]:#giving to 2 years ago
-            print("Trial {}: Giving same as 2 Years Ago, {} to {}".format(count,name_email[receiver[i]][0],name_email[i][0]))
-            satisfied = 0
-            break
-
-    count += 1
-if count>=maxTries:
-    print('Too many attempts')
-    sys.exit()
-print('Reveiver:',receiver)
+# randomly shuffle assignments until every rule is satisfied
+maxTries = 100000
+rejections = {}
+for count in range(1, maxTries + 1):
+    order = list(range(k))
+    random.shuffle(order)
+    receiver = dict(enumerate(order))
+    reasons = [violation(i, receiver[i]) for i in range(k)]
+    reasons = [x for x in reasons if x]
+    if not reasons:
+        break
+    rejections[reasons[0]] = rejections.get(reasons[0], 0) + 1
+else:
+    print('Too many attempts ({}); rejections: {}'.format(maxTries, rejections))
+    sys.exit(1)
+print('Found a valid assignment on attempt {} (rejections: {})'.format(count, rejections))
 
 
-
-# output assignments to file
-
-
-# first a summary, both to screen and to file
-print('Summary:')
-f2.write('\nSummary:\n\n')
-
+# compose each person's email
+emails = []
 for i in range(k):
-
-  print(name_email[i][0].ljust(15)+' gives a gift to     '+name_email[receiver[i]][0])
-  f2.write(name_email[i][0].ljust(15)+' gives a gift to     '+name_email[receiver[i]][0]+'\n')
-
-
-
-# then the text for the individual emails
-#for i in range(k):
-#  f2.write(bar)
-#  message = MIMEText('\nTo:\n\n'+name_email[i][1]+'\n\n'+
-#          'Dear '+name_email[i][0]+',\n'+
-#          '     You are invited to participate in the holiday gift exchange.    Your assignment is to give a gift to '+name_email[receiver[i]][0]+' with approximately value of $100.\n\n'+
-#          '              Sincerely,\n'+
-#          '              The Gift-Exchange-O-Matic, version 0.2017.0\n')
-#  message['to'] = 'ngreeney@gmail.com'
-#  message['from'] = 'ngreeney@gmail.com'
-#  message['subject'] = 'Sanders Xmas Exchange'
-#  raw = base64.urlsafe_b64encode(message.as_string())
+    giver, recv = people[i][0], people[receiver[i]][0]
+    text = ('Dear {g},\n\n'
+            'You are invited to participate in the Xmas Gift Exchange. '
+            'Your assignment is to give a gift to {r} with an approximate value of ${a}.\n\n'
+            'Sincerely,\n'
+            'The Gift-Exchange-O-Matic, version {v}\n').format(g=giver, r=recv, a=amount, v=version)
+    html_body = ('Dear {g},<br><br>'
+                 'You are invited to participate in the Xmas Gift Exchange. '
+                 'Your assignment is to give a gift to <strong>{r}</strong> '
+                 'with an approximate value of ${a}.<br><br>'
+                 'Sincerely,<br>'
+                 'The Gift-Exchange-O-Matic, version {v}').format(
+                     g=html.escape(giver), r=html.escape(recv), a=amount, v=html.escape(version))
+    emails.append((giver, people[i][1], text, html_body))
 
 
+if not send:
+    # dry run: show everything on screen and in the output file
+    with open(outFname, 'w') as f2:
+        print('Summary:')
+        f2.write('\nSummary:\n\n')
+        for i in range(k):
+            line = people[i][0].ljust(15) + ' gives a gift to     ' + people[receiver[i]][0]
+            print(line)
+            f2.write(line + '\n')
+        for giver, to, text, _ in emails:
+            f2.write(bar)
+            f2.write('To: ' + to + '\nSubject: ' + subject + '\n\n' + text)
+    print('\nDry run only; nothing was sent. Add -send to email everyone.')
+    sys.exit(0)
 
-f.close()
-f2.close()
+
+# send mode: never print or save who has whom; Gmail's Sent folder is the record
+import mailer
+
+print('\nAbout to email {} people (subject "{}", ${}):'.format(k, subject, amount))
+for giver, to, _, _ in emails:
+    print('  ' + giver.ljust(15) + to)
+if input('Type "send" to send them: ').strip().lower() != 'send':
+    print('Cancelled; nothing was sent.')
+    sys.exit(0)
+
+service = mailer.get_service(clientSecret)
+for n, (giver, to, text, html_body) in enumerate(emails):
+    try:
+        mailer.send(service, mailer.build_message(to, subject, text, html_body))
+    except Exception as e:
+        # some people already have their assignment, so a re-draw would be unfair;
+        # save the unsent emails so they can be sent by hand
+        unsent = outFname + '.unsent'
+        with open(unsent, 'w') as f2:
+            for g, t, body, _ in emails[n:]:
+                f2.write(bar + 'To: ' + t + '\nSubject: ' + subject + '\n\n' + body)
+        print('\nFAILED sending to {} ({}): {}'.format(giver, to, e))
+        print('{} of {} emails were sent. Do NOT re-run the draw. The unsent emails '
+              'are in {}; forward them without reading.'.format(n, k, unsent))
+        sys.exit(1)
+    print('  sent to ' + giver)
+print('\nAll {} emails sent. Search your Gmail Sent folder for "{}" if you ever need the history.'.format(k, subject))
